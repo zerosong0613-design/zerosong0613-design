@@ -265,6 +265,8 @@ footer a { color: var(--muted); }
 <script>
 const PROXY = "https://vtxdqesewrsgyhzdvhfo.supabase.co/functions/v1/kma-proxy";
 const FRAMES = 13;
+const QPF_EFS = [20, 40, 60, 80, 100, 120]; // 앞으로 2시간: 20분 간격 6장(서버가 10분마다 미리 받아 둠)
+const QPF_SIZE = 1080;
 const $ = id => document.getElementById(id);
 const pad = n => String(n).padStart(2, "0");
 
@@ -499,7 +501,7 @@ const SAT_CH = [
 ];
 const NOTES = {
   radar: "지금 실제로 비가 오는 곳이에요. ▶를 누르면 지난 2시간 동안 비구름이 어떻게 왔는지 보여요.",
-  qpf: "비구름이 앞으로 어디로 갈지 예측한 영상이에요. 10분 뒤부터 2시간 뒤까지.",
+  qpf: "비구름이 앞으로 어디로 갈지 예측한 영상이에요. 20분 뒤부터 2시간 뒤까지, 20분 간격.",
 };
 const S = { mode: "radar", obs: "ir105", frames: [], idx: 0, timer: null, token: 0, zoom: false };
 try {
@@ -582,25 +584,27 @@ async function loadImages() {
   S.frames = []; updateTicks();
   $("img").removeAttribute("src"); $("stamp").hidden = true;
   showMsg("영상 불러오는 중", "몇 초 걸릴 수 있어요.");
-  const base = S.mode === "sat" ? { kind: "sat", obs: S.obs, size: 1440 } : S.mode === "radar" ? { kind: "radar", size: 1440 } : { kind: "qpf", ef: 60, size: 1440 };
+  const base = S.mode === "sat" ? { kind: "sat", obs: S.obs, size: 1440 } : S.mode === "radar" ? { kind: "radar", size: 1440 } : { kind: "qpf", ef: QPF_EFS[0], size: QPF_SIZE };
   let latest;
   try { latest = await getImage(base); }
   catch (err) { if (token !== S.token) return; const [t, b] = explain(err); showMsg(t, b); return; }
   if (token !== S.token) { URL.revokeObjectURL(latest.url); return; }
   const at = parseTm(latest.tm);
   if (S.mode === "qpf") {
-    S.frames = Array.from({ length: 12 }, (_, i) => ({ ef: (i + 1) * 10, at: new Date(at.getTime() + (i + 1) * 600e3), url: null }));
-    S.frames[5].url = latest.url; $("range").max = "11"; show(5);
+    S.frames = QPF_EFS.map(ef => ({ ef, at: new Date(at.getTime() + ef * 60e3), url: null }));
+    S.frames[0].url = latest.url; $("range").max = String(S.frames.length - 1); show(0);
   } else {
     S.frames = Array.from({ length: FRAMES }, (_, i) => ({ at: new Date(at.getTime() - (FRAMES - 1 - i) * 600e3), url: null }));
     S.frames[FRAMES - 1].url = latest.url; $("range").max = String(FRAMES - 1); show(FRAMES - 1);
   }
   updateTicks();
-  const todo = S.frames.map((f, i) => i).filter(i => !S.frames[i].url).reverse();
+  // 예측은 앞 시각부터, 레이더·위성은 최근 것부터 받음. 실패한 장은 한 바퀴 더 시도
+  let todo = S.frames.map((f, i) => i).filter(i => !S.frames[i].url);
+  if (S.mode !== "qpf") todo.reverse();
   const worker = async () => {
     while (todo.length) {
       const i = todo.shift(); const f = S.frames[i];
-      const p = S.mode === "qpf" ? { kind: "qpf", ef: f.ef, tm: latest.tm, size: 1440 } : { ...base, tm: fmtTm(f.at) };
+      const p = S.mode === "qpf" ? { kind: "qpf", ef: f.ef, tm: latest.tm, size: QPF_SIZE } : { ...base, tm: fmtTm(f.at) };
       try {
         const r = await getImage(p);
         if (token !== S.token) { URL.revokeObjectURL(r.url); return; }
@@ -609,13 +613,20 @@ async function loadImages() {
       updateTicks();
     }
   };
-  await Promise.all([worker(), worker()]);
-  if (token !== S.token) return;
+  for (let round = 0; round < 2; round++) {
+    todo = S.frames.map((f, i) => i).filter(i => !S.frames[i].url);
+    if (!todo.length) break;
+    if (S.mode !== "qpf") todo.reverse();
+    await Promise.all([worker(), worker()]);
+    if (token !== S.token) return;
+  }
+  const total = S.frames.length;
   const cur = S.frames[S.idx];
   S.frames = S.frames.filter(f => f.url);
   $("range").max = String(Math.max(0, S.frames.length - 1));
   show(Math.max(0, S.frames.indexOf(cur)));
   updateTicks();
+  if (S.frames.length < total) $("load").textContent = `${total}장 중 ${S.frames.length}장만 받았어요`;
 }
 
 document.querySelector(".tabs").addEventListener("click", e => {
